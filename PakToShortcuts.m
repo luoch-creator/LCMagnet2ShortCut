@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <SafariServices/SafariServices.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
@@ -235,6 +236,30 @@ static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
 static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
                           WKNavigationAction *nav, WKWebpagePreferences *prefs, id userInfo,
                           void (^decisionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *));
+static void SCRunShortcut(NSURL *original, NSString *via);
+static void SCWVPatchClass(Class cls);
+
+#pragma mark - SFSafariViewController 拦截（应用用系统内置浏览器壳打开外链）
+
+static NSURL *(*orig_svc_initWithURL)(id, SEL, NSURL *);
+static id hook_svc_initWithURL(id self, SEL _cmd, NSURL *url) {
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC(%@)", why]);
+        return orig_svc_initWithURL(self, _cmd, [NSURL URLWithString:@"about:blank"]);
+    }
+    return orig_svc_initWithURL(self, _cmd, url);
+}
+
+static id (*orig_svc_initWithConfigURL)(id, SEL, id, NSURL *);
+static id hook_svc_initWithConfigURL(id self, SEL _cmd, id configuration, NSURL *url) {
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC+cfg(%@)", why]);
+        return orig_svc_initWithConfigURL(self, _cmd, configuration, [NSURL URLWithString:@"about:blank"]);
+    }
+    return orig_svc_initWithConfigURL(self, _cmd, configuration, url);
+}
 
 static void SCRunShortcut(NSURL *original, NSString *via) {
     SCWriteLog([NSString stringWithFormat:@"拦截(%@|%@) → 捷径「%@」", via, original, SCShortcutName()]);
@@ -306,9 +331,26 @@ static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
 
 static void hook_wv_setNavigationDelegate(id self, SEL _cmd, id delegate) {
     orig_wv_setDelegate(self, _cmd, delegate);
+    SCWriteLog([NSString stringWithFormat:@"setNavigationDelegate: %@",
+                delegate ? NSStringFromClass([delegate class]) : @"(nil)"]);
     dispatch_async(dispatch_get_main_queue(), ^{
         SCWVPatchClass([delegate class]);
     });
+}
+
+// 应用的 delegate 可能在我们初始化之前就已设好（早于 constructor 的异步块）。
+// 每次网页加载动作发生时再补一次丁，兜住这种时序。
+static long (*orig_wv_loadRequest)(id, SEL, NSURLRequest *);
+static long hook_wv_loadRequest(id self, SEL _cmd, NSURLRequest *request) {
+    SCWVPatchClass([[(WKWebView *)self navigationDelegate] class]);
+    return orig_wv_loadRequest(self, _cmd, request);
+}
+
+static long (*orig_wv_loadData)(id, SEL, NSData *, NSString *, NSString *, NSURL *);
+static long hook_wv_loadData(id self, SEL _cmd, NSData *data, NSString *mime,
+                             NSString *enc, NSURL *base) {
+    SCWVPatchClass([[(WKWebView *)self navigationDelegate] class]);
+    return orig_wv_loadData(self, _cmd, data, mime, enc, base);
 }
 
 static void SCSwizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
@@ -345,6 +387,21 @@ static void SCInit(void) {
             method_setImplementation(mSet, (IMP)hook_wv_setNavigationDelegate);
         } else {
             SCWriteLog(@"未找到 WKWebView setNavigationDelegate:（WebKit 版本差异？）");
+        }
+        SCSwizzle(wv, @selector(loadRequest:),
+                  (IMP)hook_wv_loadRequest, (IMP *)&orig_wv_loadRequest);
+        SCSwizzle(wv, @selector(loadData:MIMEType:characterEncodingName:baseURL:),
+                  (IMP)hook_wv_loadData, (IMP *)&orig_wv_loadData);
+
+        Class svc = objc_lookUpClass("SFSafariViewController");
+        if (svc) {
+            SCSwizzle(svc, @selector(initWithURL:),
+                      (IMP)hook_svc_initWithURL, (IMP *)&orig_svc_initWithURL);
+            SCSwizzle(svc, @selector(initWithConfiguration:URL:),
+                      (IMP)hook_svc_initWithConfigURL, (IMP *)&orig_svc_initWithConfigURL);
+            SCWriteLog(@"SFSafariViewController 钩子已装");
+        } else {
+            SCWriteLog(@"SFSafariViewController 类不存在（此环境无 SafariServices）");
         }
         SCWriteLog([NSString stringWithFormat:@"已挂载：捷径=「%@」规则数=%@",
                     SCShortcutName(), @(SCRules().count)]);

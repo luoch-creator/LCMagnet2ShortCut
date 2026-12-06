@@ -13,6 +13,7 @@ xcrun --sdk iphoneos clang \
   -framework Foundation \
   -framework UIKit \
   -framework WebKit \
+  -framework SafariServices \
   -fobjc-arc \
   -O2 \
   -install_name "@rpath/PakToShortcuts.dylib" \
