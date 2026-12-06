@@ -201,19 +201,36 @@ static NSURL *SCShortcutURLForText(NSString *text) {
     return [NSURL URLWithString:s];
 }
 
-static void SCRunShortcutText(NSString *text, NSString *via) {
-    SCWriteLog([NSString stringWithFormat:@"拦截(%@|%@) → 捷径「%@」", via, text, SCShortcutName()]);
-    NSURL *sc = SCShortcutURLForText(text);
+static NSURL *SCShortcutURLForTextName(NSString *text, NSString *name) {
+    NSString *link = SCEncode(text ?: @"");
+    NSString *s = [NSString stringWithFormat:
+                   @"shortcuts://run-shortcut?name=%@&input=text&text=%@",
+                   SCEncode(name), link];
+    return [NSURL URLWithString:s];
+}
+
+static void SCRunShortcutTextName(NSString *text, NSString *name, NSString *via) {
+    SCWriteLog([NSString stringWithFormat:@"拦截(%@|%@) → 捷径「%@」", via, text, name]);
+    NSURL *sc = SCShortcutURLForTextName(text, name);
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication.sharedApplication openURL:sc options:@{} completionHandler:^(BOOL ok) {
             if (!ok) {
-                SCWriteLog(@"shortcuts:// 打开失败（捷径「PikPak中转」存在吗？）");
+                SCWriteLog([NSString stringWithFormat:@"shortcuts:// 打开失败（捷径「%@」存在吗？）", name]);
             }
         }];
     });
 }
 
+static void SCRunShortcutText(NSString *text, NSString *via) {
+    SCRunShortcutTextName(text, SCShortcutName(), via);
+}
+
 #pragma mark - 剪贴板拦截（应用的"复制磁力"走 UIPasteboard，不经 openURL）
+
+static NSString *SCClipboardShortcutName(void) {
+    NSString *n = SCConfig()[@"ClipboardShortcutName"];
+    return [n length] ? n : @"115离线下载";
+}
 
 static NSArray<NSString *> *SCClipboardPrefixes(void) {
     NSArray *arr = SCConfig()[@"ClipboardPrefixes"];
@@ -235,7 +252,7 @@ static void SCWatchPasteboardString(NSString *str) {
         }
     }
     if (hit) {
-        SCRunShortcutText(str, @"剪贴板");
+        SCRunShortcutTextName(str, SCClipboardShortcutName(), @"剪贴板");
     } else if (SCObserveAll()) {
         SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(%lu字符) %@",
                     (unsigned long)str.length,
@@ -245,18 +262,18 @@ static void SCWatchPasteboardString(NSString *str) {
 
 static void (*orig_pb_setString)(id, SEL, NSString *);
 static void hook_pb_setString(id self, SEL _cmd, NSString *str) {
+    orig_pb_setString(self, _cmd, str);  // 先确保剪贴板真正写入完成
     SCWatchPasteboardString(str);
-    orig_pb_setString(self, _cmd, str);
 }
 
 static void (*orig_pb_setValue)(id, SEL, id, NSString *);
 static void hook_pb_setValue(id self, SEL _cmd, id value, NSString *type) {
+    orig_pb_setValue(self, _cmd, value, type);
     if ([value isKindOfClass:[NSString class]]) {
         SCWatchPasteboardString(value);
     } else if (SCObserveAll()) {
         SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(对象,%@)", type]);
     }
-    orig_pb_setValue(self, _cmd, value, type);
 }
 
 static void SCWatchPasteboardData(NSData *data, NSString *type) {
@@ -276,12 +293,13 @@ static void SCWatchPasteboardData(NSData *data, NSString *type) {
 
 static void (*orig_pb_setData)(id, SEL, NSData *, NSString *);
 static void hook_pb_setData(id self, SEL _cmd, NSData *data, NSString *type) {
-    SCWatchPasteboardData(data, type);
     orig_pb_setData(self, _cmd, data, type);
+    SCWatchPasteboardData(data, type);
 }
 
 static void (*orig_pb_setItems)(id, SEL, NSArray *);
 static void hook_pb_setItems(id self, SEL _cmd, NSArray *items) {
+    orig_pb_setItems(self, _cmd, items);
     for (NSDictionary *item in items) {
         if (![item isKindOfClass:[NSDictionary class]]) {
             continue;
@@ -294,17 +312,16 @@ static void hook_pb_setItems(id self, SEL _cmd, NSArray *items) {
             }
         }
     }
-    orig_pb_setItems(self, _cmd, items);
 }
 
 static void (*orig_pb_setObjects)(id, SEL, NSArray *);
 static void hook_pb_setObjects(id self, SEL _cmd, NSArray *objects) {
+    orig_pb_setObjects(self, _cmd, objects);
     for (id v in objects) {
         if ([v isKindOfClass:[NSString class]]) {
             SCWatchPasteboardString(v);
         }
     }
-    orig_pb_setObjects(self, _cmd, objects);
 }
 
 static NSMutableDictionary *SCPBPatchedClasses;
@@ -672,7 +689,7 @@ static void SCInit(void) {
         } else {
             SCWriteLog(@"SFSafariViewController 类不存在（此环境无 SafariServices）");
         }
-        SCWriteLog([NSString stringWithFormat:@"已挂载 v8：捷径=「%@」规则数=%@ 剪贴板前缀=%@",
-                    SCShortcutName(), @(SCRules().count), SCClipboardPrefixes()]);
+        SCWriteLog([NSString stringWithFormat:@"已挂载 v9：捷径=「%@」剪贴板捷径=「%@」规则数=%@",
+                    SCShortcutName(), SCClipboardShortcutName(), @(SCRules().count)]);
     });
 }
