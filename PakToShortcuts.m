@@ -253,6 +253,54 @@ static void hook_pb_setValue(id self, SEL _cmd, id value, NSString *type) {
     orig_pb_setValue(self, _cmd, value, type);
 }
 
+static void SCWatchPasteboardData(NSData *data, NSString *type) {
+    if (![data isKindOfClass:[NSData class]] || ![data length]) {
+        return;
+    }
+    NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (str) {
+        if (SCObserveAll()) {
+            SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(数据,%@)", type]);
+        }
+        SCWatchPasteboardString(str);
+    } else if (SCObserveAll()) {
+        SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(二进制,%@,%lu字节)", type, (unsigned long)data.length]);
+    }
+}
+
+static void (*orig_pb_setData)(id, SEL, NSData *, NSString *);
+static void hook_pb_setData(id self, SEL _cmd, NSData *data, NSString *type) {
+    SCWatchPasteboardData(data, type);
+    orig_pb_setData(self, _cmd, data, type);
+}
+
+static void (*orig_pb_setItems)(id, SEL, NSArray *);
+static void hook_pb_setItems(id self, SEL _cmd, NSArray *items) {
+    for (NSDictionary *item in items) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        for (id v in item.allValues) {
+            if ([v isKindOfClass:[NSString class]]) {
+                SCWatchPasteboardString(v);
+            } else if ([v isKindOfClass:[NSData class]]) {
+                SCWatchPasteboardData(v, @"setItems");
+            }
+        }
+    }
+    orig_pb_setItems(self, _cmd, items);
+}
+
+static void (*orig_pb_setObjects)(id, SEL, NSArray *);
+static void hook_pb_setObjects(id self, SEL _cmd, NSArray *objects) {
+    for (id v in objects) {
+        if ([v isKindOfClass:[NSString class]]) {
+            SCWatchPasteboardString(v);
+        }
+    }
+    orig_pb_setObjects(self, _cmd, objects);
+}
+
 #pragma mark - Hook
 
 static void (*orig_openURL_options_completion)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL));
@@ -532,6 +580,12 @@ static void SCInit(void) {
                   (IMP)hook_pb_setString, (IMP *)&orig_pb_setString);
         SCSwizzle(pb, @selector(setValue:forPasteboardType:),
                   (IMP)hook_pb_setValue, (IMP *)&orig_pb_setValue);
+        SCSwizzle(pb, @selector(setData:forPasteboardType:),
+                  (IMP)hook_pb_setData, (IMP *)&orig_pb_setData);
+        SCSwizzle(pb, @selector(setItems:),
+                  (IMP)hook_pb_setItems, (IMP *)&orig_pb_setItems);
+        SCSwizzle(pb, @selector(setObjects:),
+                  (IMP)hook_pb_setObjects, (IMP *)&orig_pb_setObjects);
 
         Class svc = objc_lookUpClass("SFSafariViewController");
         if (svc) {
