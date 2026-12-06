@@ -310,6 +310,15 @@ static void hook_pb_setObjects(id self, SEL _cmd, NSArray *objects) {
 static NSMutableDictionary *SCPBPatchedClasses;
 static NSLock *SCPBLock;
 
+static dispatch_once_t sSCPBOnce;
+static void SCWVPatchPasteboardClassOnce(Class cls) {
+    dispatch_once(&sSCPBOnce, ^{
+        SCWVPatchPasteboardClass(cls);
+        SCWriteLog([NSString stringWithFormat:@"剪贴板实际类=%@",
+                    cls ? NSStringFromClass(cls) : @"(nil)"]);
+    });
+}
+
 static void SCWVPatchPasteboardClass(Class cls) {
     if (!cls) {
         return;
@@ -567,6 +576,17 @@ static long hook_wv_loadData(id self, SEL _cmd, NSData *data, NSString *mime,
     return orig_wv_loadData(self, _cmd, data, mime, enc, base);
 }
 
+static BOOL SCIsOwnHookIMP(IMP imp) {
+    return imp == (IMP)hook_pb_setString || imp == (IMP)hook_pb_setValue ||
+           imp == (IMP)hook_pb_setData || imp == (IMP)hook_pb_setItems ||
+           imp == (IMP)hook_pb_setObjects || imp == (IMP)hook_wv_setNavigationDelegate ||
+           imp == (IMP)hook_wv_loadRequest || imp == (IMP)hook_wv_loadData ||
+           imp == (IMP)hook_openURL_options_completion || imp == (IMP)hook_openURL_legacy ||
+           imp == (IMP)hook_canOpenURL || imp == (IMP)SCWVDecideOld ||
+           imp == (IMP)SCWVDecideNew || imp == (IMP)hook_svc_initWithURL ||
+           imp == (IMP)hook_svc_initWithConfigURL;
+}
+
 static NSInteger SCSwizzleLog(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
@@ -574,7 +594,14 @@ static NSInteger SCSwizzleLog(Class cls, SEL sel, IMP newImp, IMP *origOut) {
                     NSStringFromClass(cls), NSStringFromSelector(sel)]);
         return 0;
     }
-    *origOut = method_getImplementation(m);
+    IMP cur = method_getImplementation(m);
+    if (SCIsOwnHookIMP(cur)) {
+        // 继承自已补丁的父类：再补会造出 hook→hook 自调用死循环
+        SCWriteLog([NSString stringWithFormat:@"类 %@ 的 %@ 继承自已补丁父类（跳过防递归）",
+                    NSStringFromClass(cls), NSStringFromSelector(sel)]);
+        return 0;
+    }
+    *origOut = cur;
     method_setImplementation(m, newImp);
     return 1;
 }
@@ -628,14 +655,9 @@ static void SCInit(void) {
         Method mGP = class_getClassMethod(pb, @selector(generalPasteboard));
         if (mGP) {
             IMP origGP = method_getImplementation(mGP);
-            __block dispatch_once_t once;
             method_setImplementation(mGP, imp_implementationWithBlock(^id(id selfCls) {
                 id inst = ((id(*)(id, SEL))origGP)(selfCls, @selector(generalPasteboard));
-                dispatch_once(&once, ^{
-                    SCWVPatchPasteboardClass(object_getClass(inst));
-                    SCWriteLog([NSString stringWithFormat:@"剪贴板实际类=%@",
-                                NSStringFromClass(object_getClass(inst))]);
-                });
+                SCWVPatchPasteboardClassOnce(object_getClass(inst));
                 return inst;
             }));
         }
