@@ -58,6 +58,11 @@ static NSDictionary *SCConfig(void) {
     return config;
 }
 
+static BOOL SCObserveAll(void) {
+    NSNumber *n = SCConfig()[@"ObserveAll"];
+    return n ? [n boolValue] : YES;  // 诊断期默认记录全部流量，稳定后可关
+}
+
 static NSString *SCShortcutName(void) {
     NSString *n = SCConfig()[@"ShortcutName"];
     return [n length] ? n : SCDefaultShortcutName();
@@ -191,6 +196,8 @@ static void hook_openURL_options_completion(id self, SEL _cmd, NSURL *url,
     if (url && SCShouldIntercept(url, &why)) {
         SCWriteLog([NSString stringWithFormat:@"拦截openURL(%@) %@ → 捷径「%@」", why, url, SCShortcutName()]);
         url = SCShortcutURLFor(url);
+    } else if (url && SCObserveAll()) {
+        SCWriteLog([NSString stringWithFormat:@"观察 openURL(%@) %@", url.scheme, url]);
     }
     orig_openURL_options_completion(self, _cmd, url, options, completion);
 }
@@ -202,6 +209,8 @@ static BOOL hook_openURL_legacy(id self, SEL _cmd, NSURL *url) {
     if (url && SCShouldIntercept(url, &why)) {
         SCWriteLog([NSString stringWithFormat:@"拦截openURL(%@,旧接口) %@ → 捷径「%@」", why, url, SCShortcutName()]);
         url = SCShortcutURLFor(url);
+    } else if (url && SCObserveAll()) {
+        SCWriteLog([NSString stringWithFormat:@"观察 openURL(%@,旧接口) %@", url.scheme, url]);
     }
     return orig_openURL_legacy(self, _cmd, url);
 }
@@ -349,6 +358,13 @@ static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
+    if (url && SCObserveAll() && nav.targetFrame.isMainFrame) {
+        NSData *body = nav.request.HTTPBody;
+        SCWriteLog([NSString stringWithFormat:@"观察 web导航(类型%ld,%@) %@%@",
+                   (long)nav.navigationType,
+                   nav.targetFrame.isMainFrame ? @"主" : @"子", url,
+                   body ? [NSString stringWithFormat:@" [POST body %lu 字节]", (unsigned long)body.length] : @""]);
+    }
     if (orig) {
         orig(self, _cmd, webView, nav, decisionHandler);
     } else {
@@ -368,6 +384,10 @@ static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
         SCRunShortcut(url, why);
         decisionHandler(WKNavigationActionPolicyCancel, prefs ?: [[WKWebpagePreferences alloc] init]);
         return;
+    }
+    if (url && SCObserveAll() && nav.targetFrame.isMainFrame) {
+        SCWriteLog([NSString stringWithFormat:@"观察 web导航(%@,%@) %@",
+                    @(nav.navigationType), nav.targetFrame.isMainFrame ? @"主" : @"子", url]);
     }
     if (orig) {
         orig(self, _cmd, webView, nav, prefs, userInfo, decisionHandler);
