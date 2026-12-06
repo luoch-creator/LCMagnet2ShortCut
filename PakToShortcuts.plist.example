@@ -4,9 +4,18 @@
 <dict>
 	<key>ShortcutName</key>
 	<string>PikPak中转</string>
-	<key>Schemes</key>
+	<key>Rules</key>
 	<array>
-		<string>pikpak</string>
+		<dict>
+			<key>Scheme</key>
+			<string>pikpak</string>
+		</dict>
+		<dict>
+			<key>Scheme</key>
+			<string>https</string>
+			<key>HostSuffix</key>
+			<string>mypikpak.com</string>
+		</dict>
 	</array>
 </dict>
 </plist>

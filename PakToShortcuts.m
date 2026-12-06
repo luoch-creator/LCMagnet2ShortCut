@@ -1,11 +1,13 @@
 // PakToShortcuts — LiveContainer guest tweak
-// 拦截 guest 应用发出的指定 scheme 的 openURL 调用（默认 pikpak://），
-// 改写为 shortcuts://run-shortcut 唤起系统捷径，原始链接作为文本输入传入。
+// 拦截 guest 应用发出的 openURL 调用，命中规则的改写为
+// shortcuts://run-shortcut 唤起系统捷径，原始链接作为文本输入传入。
 //
 // 纯 Objective-C 手动 swizzle，不依赖 Theos/Logos，普通 clang 即可编译。
 // 配置（可选）：与本 dylib 同目录放置 PakToShortcuts.plist：
-//   ShortcutName = "PikPak中转"      （捷径名，需要 URL 编码安全字符除外）
-//   Schemes      = ["pikpak"]        （要拦截的 scheme，大小写不敏感，不含 "://"）
+//   ShortcutName = "PikPak中转"
+//   Rules = [ { Scheme = "pikpak" },
+//             { Scheme = "https"; HostSuffix = "mypikpak.com" } ]
+// 规则字段：Scheme（必填）、HostSuffix / PathPrefix（可选，同时命中才算拦截）。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -19,8 +21,9 @@ static NSString *SCDefaultShortcutName(void) {
     return @"PikPak中转";
 }
 
-static NSArray<NSString *> *SCDefaultSchemes(void) {
-    return @[ @"pikpak" ];
+static NSArray<NSDictionary *> *SCDefaultRules(void) {
+    return @[ @{ @"Scheme": @"pikpak" },
+              @{ @"Scheme": @"https", @"HostSuffix": @"mypikpak.com" } ];
 }
 
 static NSString *SCDylibDir(void) {
@@ -46,7 +49,7 @@ static NSDictionary *SCConfig(void) {
         }
         if (!d) {
             d = @{ @"ShortcutName": SCDefaultShortcutName(),
-                   @"Schemes": SCDefaultSchemes() };
+                   @"Rules": SCDefaultRules() };
         }
         config = d;
     });
@@ -58,22 +61,52 @@ static NSString *SCShortcutName(void) {
     return [n length] ? n : SCDefaultShortcutName();
 }
 
-static NSSet<NSString *> *SCSchemes(void) {
-    NSArray *arr = SCConfig()[@"Schemes"];
+static NSArray<NSDictionary *> *SCRules(void) {
+    NSArray *arr = SCConfig()[@"Rules"];
     if (![arr isKindOfClass:[NSArray class]] || ![arr count]) {
-        arr = SCDefaultSchemes();
+        arr = SCDefaultRules();
     }
-    NSMutableSet *set = [NSMutableSet set];
-    for (NSString *s in arr) {
-        if ([s isKindOfClass:[NSString class]] && [s length]) {
-            [set addObject:s.lowercaseString];
-        }
-    }
-    return set;
+    return arr;
 }
 
-static BOOL SCMatches(NSString *scheme) {
-    return scheme && [SCSchemes() containsObject:scheme.lowercaseString];
+static BOOL SCRuleMatches(NSDictionary *rule, NSURL *url, NSString **why) {
+    NSString *scheme = rule[@"Scheme"];
+    if (![scheme isKindOfClass:[NSString class]] || ![scheme length]) {
+        return NO;
+    }
+    if (![url.scheme.lowercaseString isEqualToString:scheme.lowercaseString]) {
+        return NO;
+    }
+    NSString *suffix = rule[@"HostSuffix"];
+    if ([suffix isKindOfClass:[NSString class]] && [suffix length]) {
+        NSString *host = url.host.lowercaseString ?: @"";
+        if (![host hasSuffix:suffix.lowercaseString]) {
+            return NO;
+        }
+    }
+    NSString *prefix = rule[@"PathPrefix"];
+    if ([prefix isKindOfClass:[NSString class]] && [prefix length]) {
+        NSString *p = url.path.lowercaseString ?: @"";
+        if (![p hasPrefix:prefix.lowercaseString]) {
+            return NO;
+        }
+    }
+    if (why) {
+        *why = scheme;
+    }
+    return YES;
+}
+
+static BOOL SCShouldIntercept(NSURL *url, NSString **why) {
+    if (!url) {
+        return NO;
+    }
+    for (NSDictionary *rule in SCRules()) {
+        if ([rule isKindOfClass:[NSDictionary class]] && SCRuleMatches(rule, url, why)) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 #pragma mark - URL 构造
@@ -108,8 +141,9 @@ static void (*orig_openURL_options_completion)(id, SEL, NSURL *, NSDictionary *,
 
 static void hook_openURL_options_completion(id self, SEL _cmd, NSURL *url,
                                             NSDictionary *options, void (^completion)(BOOL)) {
-    if (url && SCMatches(url.scheme)) {
-        NSLog(@"[PakToShortcuts] 拦截 %@ → 转发捷径「%@」", url, SCShortcutName());
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        NSLog(@"[PakToShortcuts] 拦截(%@) %@ → 转发捷径「%@」", why, url, SCShortcutName());
         url = SCShortcutURLFor(url);
     }
     orig_openURL_options_completion(self, _cmd, url, options, completion);
@@ -118,8 +152,9 @@ static void hook_openURL_options_completion(id self, SEL _cmd, NSURL *url,
 static BOOL (*orig_openURL_legacy)(id, SEL, NSURL *);
 
 static BOOL hook_openURL_legacy(id self, SEL _cmd, NSURL *url) {
-    if (url && SCMatches(url.scheme)) {
-        NSLog(@"[PakToShortcuts] 拦截(旧接口) %@ → 转发捷径「%@」", url, SCShortcutName());
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        NSLog(@"[PakToShortcuts] 拦截(%@,旧接口) %@ → 转发捷径「%@」", why, url, SCShortcutName());
         url = SCShortcutURLFor(url);
     }
     return orig_openURL_legacy(self, _cmd, url);
@@ -128,9 +163,10 @@ static BOOL hook_openURL_legacy(id self, SEL _cmd, NSURL *url) {
 static BOOL (*orig_canOpenURL)(id, SEL, NSURL *);
 
 static BOOL hook_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    NSString *why = nil;
     // guest 没法声明 LSApplicationQueriesSchemes，应用若先探测 canOpenURL
-    // 会拿到 NO 而不发起跳转；这里对目标 scheme 恒返回 YES。
-    if (url && SCMatches(url.scheme)) {
+    // 会拿到 NO 而不发起跳转；这里对命中规则的 URL 恒返回 YES。
+    if (url && SCShouldIntercept(url, &why)) {
         return YES;
     }
     return orig_canOpenURL(self, _cmd, url);
@@ -160,7 +196,7 @@ static void SCInit(void) {
         SCSwizzle(cls, @selector(canOpenURL:),
                   (IMP)hook_canOpenURL,
                   (IMP *)&orig_canOpenURL);
-        NSLog(@"[PakToShortcuts] 已挂载：schemes=%@ 捷径=「%@」",
-              [SCSchemes() allObjects], SCShortcutName());
+        NSLog(@"[PakToShortcuts] 已挂载：捷径=「%@」规则数=%@", SCShortcutName(),
+              @(SCRules().count));
     });
 }
