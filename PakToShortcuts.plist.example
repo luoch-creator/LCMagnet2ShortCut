@@ -2,20 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>ShortcutName</key>
-	<string>PikPak中转</string>
-	<key>Rules</key>
+	<key>ClipboardShortcutName</key>
+	<string>115离线下载</string>
+	<key>ClipboardPrefixes</key>
 	<array>
-		<dict>
-			<key>Scheme</key>
-			<string>pikpak</string>
-		</dict>
-		<dict>
-			<key>Scheme</key>
-			<string>https</string>
-			<key>HostSuffix</key>
-			<string>mypikpak.com</string>
-		</dict>
+		<string>magnet:</string>
 	</array>
+	<key>Logging</key>
+	<false/>
 </dict>
 </plist>
