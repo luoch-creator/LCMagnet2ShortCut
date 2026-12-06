@@ -1,4 +1,4 @@
-// PakToShortcuts v10 — LiveContainer guest tweak
+// LCMagnet2ShortCut v11 — LiveContainer guest tweak
 //
 // 唯一功能：截获 guest 应用写入剪贴板的磁力链接（magnet: 前缀），
 // 在剪贴板写入完成后自动触发捷径（默认名「115离线下载」），
@@ -6,10 +6,12 @@
 //
 // 纯 Objective-C 手动 swizzle，不依赖 Theos/Logos，普通 clang 即可编译。
 //
-// 配置（可选）：与本 dylib 同目录放置 PakToShortcuts.plist：
-//   ClipboardShortcutName = "115离线下载"   触发的捷径名
-//   ClipboardPrefixes     = ["magnet:"]     触发前缀（命中才触发）
-//   Logging               = true            打开文件日志（默认关闭）
+// 配置（开关式，改 plist 即生效，无需重新编译；重启 LiveContainer 后生效）：
+// 与本 dylib 同目录放置 LCMagnet2ShortCut.plist：
+//   ClipboardShortcutName = "115离线下载"   [开关] 触发的捷径名（想换捷径就改这里）
+//   ClipboardPrefixes     = ["magnet:"]     [开关] 触发前缀（改成别的协议也能触发）
+//   Logging               = true            [开关] 文件日志（默认关，排查问题时打开）
+// 三个键都不放 = 全部用默认值。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -41,7 +43,7 @@ static NSDictionary *SCConfig(void) {
     static NSDictionary *config;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *path = [SCDylibDir() stringByAppendingPathComponent:@"PakToShortcuts.plist"];
+        NSString *path = [SCDylibDir() stringByAppendingPathComponent:@"LCMagnet2ShortCut.plist"];
         NSDictionary *d = nil;
         if (path) {
             d = [NSDictionary dictionaryWithContentsOfFile:path];
@@ -67,7 +69,7 @@ static NSArray<NSString *> *SCClipboardPrefixes(void) {
     return arr;
 }
 
-#pragma mark - 日志（默认关闭；plist 设 Logging=true 后写入 dylib 同目录 PakToShortcuts.log）
+#pragma mark - 日志（默认关闭；plist 设 Logging=true 后写入 dylib 同目录 LCMagnet2ShortCut.log）
 
 static void SCWriteLog(NSString *msg) {
     static BOOL enabled;
@@ -84,7 +86,7 @@ static void SCWriteLog(NSString *msg) {
     dispatch_once(&pathOnce, ^{
         NSString *dir = SCDylibDir();
         if (dir) {
-            logPath = [dir stringByAppendingPathComponent:@"PakToShortcuts.log"];
+            logPath = [dir stringByAppendingPathComponent:@"LCMagnet2ShortCut.log"];
         }
     });
     if (!logPath) {
@@ -303,7 +305,7 @@ static void SCInit(void) {
                 return inst;
             }));
         }
-        SCWriteLog([NSString stringWithFormat:@"已挂载 v10：捷径=「%@」前缀=%@",
+        SCWriteLog([NSString stringWithFormat:@"已挂载 v11：捷径=「%@」前缀=%@",
                     SCClipboardShortcutName(), SCClipboardPrefixes()]);
     });
 }

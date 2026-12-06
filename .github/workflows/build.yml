@@ -1,4 +1,4 @@
-name: Build PakToShortcuts.dylib
+name: Build LCMagnet2ShortCut.dylib
 
 on:
   push:
@@ -16,5 +16,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PakToShortcuts.dylib
-          path: PakToShortcuts.dylib
+          name: LCMagnet2ShortCut.dylib
+          path: LCMagnet2ShortCut.dylib
