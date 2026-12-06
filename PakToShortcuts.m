@@ -11,6 +11,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
@@ -109,6 +110,50 @@ static BOOL SCShouldIntercept(NSURL *url, NSString **why) {
     return NO;
 }
 
+#pragma mark - 日志（系统日志会脱敏动态串，故同时写文件；LC 开了文件共享，访达可取）
+
+static void SCWriteLog(NSString *msg) {
+    NSLog(@"[PakToShortcuts] %@", msg);
+    static NSString *logPath;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = SCDylibDir();
+        if (dir) {
+            logPath = [dir stringByAppendingPathComponent:@"PakToShortcuts.log"];
+        }
+    });
+    if (!logPath) {
+        return;
+    }
+    static NSDateFormatter *fmt;
+    static dispatch_once_t fmtOnce;
+    dispatch_once(&fmtOnce, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"MM-dd HH:mm:ss.SSS";
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
+                      [fmt stringFromDate:[NSDate date]], msg];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    unsigned long long size = 0;
+    NSDictionary *attr = [fm attributesOfItemAtPath:logPath error:nil];
+    if (attr) {
+        size = [attr fileSize];
+    }
+    if (size > 65536) {
+        // 超限直接重写，避免无限增长
+        [line writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (!fh) {
+        [line writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
+}
+
 #pragma mark - URL 构造
 
 // 只允许 RFC 3986 query 里的 unreserved 字符，其余全部转义。
@@ -143,7 +188,7 @@ static void hook_openURL_options_completion(id self, SEL _cmd, NSURL *url,
                                             NSDictionary *options, void (^completion)(BOOL)) {
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
-        NSLog(@"[PakToShortcuts] 拦截(%@) %@ → 转发捷径「%@」", why, url, SCShortcutName());
+        SCWriteLog([NSString stringWithFormat:@"拦截openURL(%@) %@ → 捷径「%@」", why, url, SCShortcutName()]);
         url = SCShortcutURLFor(url);
     }
     orig_openURL_options_completion(self, _cmd, url, options, completion);
@@ -154,7 +199,7 @@ static BOOL (*orig_openURL_legacy)(id, SEL, NSURL *);
 static BOOL hook_openURL_legacy(id self, SEL _cmd, NSURL *url) {
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
-        NSLog(@"[PakToShortcuts] 拦截(%@,旧接口) %@ → 转发捷径「%@」", why, url, SCShortcutName());
+        SCWriteLog([NSString stringWithFormat:@"拦截openURL(%@,旧接口) %@ → 捷径「%@」", why, url, SCShortcutName()]);
         url = SCShortcutURLFor(url);
     }
     return orig_openURL_legacy(self, _cmd, url);
@@ -172,6 +217,100 @@ static BOOL hook_canOpenURL(id self, SEL _cmd, NSURL *url) {
     return orig_canOpenURL(self, _cmd, url);
 }
 
+#pragma mark - WKWebView 内置浏览器拦截
+
+// 应用常把外链放进内置 WKWebView（不走系统 openURL）。WKWebView 的每一次
+// 导航（含用户点链接）都会先问 WKNavigationDelegate 的 decidePolicyFor，
+// 对 delegate 的类打补丁即可在源头拦截。delegate 类各异，按类惰性补丁一次。
+
+static void (*orig_wv_decide_old)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy));
+static void (*orig_wv_decide_new)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *));
+static void (*orig_wv_setDelegate)(id, SEL, id);
+
+static NSMutableDictionary *SCWVPatchedClasses;
+static NSLock *SCWVLock;
+
+static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
+                          WKNavigationAction *nav, void (^decisionHandler)(WKNavigationActionPolicy));
+static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
+                          WKNavigationAction *nav, WKWebpagePreferences *prefs, id userInfo,
+                          void (^decisionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *));
+
+static void SCRunShortcut(NSURL *original, NSString *via) {
+    SCWriteLog([NSString stringWithFormat:@"拦截(%@|%@) → 捷径「%@」", via, original, SCShortcutName()]);
+    NSURL *sc = SCShortcutURLFor(original);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication openURL:sc options:@{} completionHandler:^(BOOL ok) {
+            if (!ok) {
+                SCWriteLog(@"shortcuts:// 打开失败（捷径「PikPak中转」存在吗？）");
+            }
+        }];
+    });
+}
+
+static void SCWVPatchClass(Class cls) {
+    if (!cls) {
+        return;
+    }
+    NSString *key = NSStringFromClass(cls);
+    [SCWVLock lock];
+    BOOL already = ([SCWVPatchedClasses objectForKey:key] != nil);
+    if (!already) {
+        [SCWVPatchedClasses setObject:@YES forKey:key];
+    }
+    [SCWVLock unlock];
+    if (already) {
+        return;
+    }
+
+    Method m;
+    m = class_getInstanceMethod(cls, @selector(webView:decidePolicyForNavigationAction:decisionHandler:));
+    if (m) {
+        orig_wv_decide_old = (void (*)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy)))method_getImplementation(m);
+        method_setImplementation(m, (IMP)SCWVDecideOld);
+        SCWriteLog(@"已补丁 delegate(老签名)");
+    }
+    m = class_getInstanceMethod(cls, @selector(webView:decidePolicyFor:preferences:userInfo:decisionHandler:));
+    if (m) {
+        orig_wv_decide_new = (void (*)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *)))method_getImplementation(m);
+        method_setImplementation(m, (IMP)SCWVDecideNew);
+        SCWriteLog(@"已补丁 delegate(新签名)");
+    }
+    SCWriteLog([NSString stringWithFormat:@"WKNavigationDelegate 类=%@ 已处理", key]);
+}
+
+static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
+                          WKNavigationAction *nav, void (^decisionHandler)(WKNavigationActionPolicy)) {
+    NSURL *url = nav.request.URL;
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        SCRunShortcut(url, why);
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    orig_wv_decide_old(self, _cmd, webView, nav, decisionHandler);
+}
+
+static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
+                          WKNavigationAction *nav, WKWebpagePreferences *prefs, id userInfo,
+                          void (^decisionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *)) {
+    NSURL *url = nav.request.URL;
+    NSString *why = nil;
+    if (url && SCShouldIntercept(url, &why)) {
+        SCRunShortcut(url, why);
+        decisionHandler(WKNavigationActionPolicyCancel, prefs ?: [[WKWebpagePreferences alloc] init]);
+        return;
+    }
+    orig_wv_decide_new(self, _cmd, webView, nav, prefs, userInfo, decisionHandler);
+}
+
+static void hook_wv_setNavigationDelegate(id self, SEL _cmd, id delegate) {
+    orig_wv_setDelegate(self, _cmd, delegate);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SCWVPatchClass([delegate class]);
+    });
+}
+
 static void SCSwizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
@@ -185,6 +324,8 @@ static void SCSwizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
 
 __attribute__((constructor))
 static void SCInit(void) {
+    SCWVPatchedClasses = [NSMutableDictionary dictionary];
+    SCWVLock = [[NSLock alloc] init];
     dispatch_async(dispatch_get_main_queue(), ^{
         Class cls = [UIApplication class];
         SCSwizzle(cls, @selector(openURL:options:completionHandler:),
@@ -196,7 +337,16 @@ static void SCInit(void) {
         SCSwizzle(cls, @selector(canOpenURL:),
                   (IMP)hook_canOpenURL,
                   (IMP *)&orig_canOpenURL);
-        NSLog(@"[PakToShortcuts] 已挂载：捷径=「%@」规则数=%@", SCShortcutName(),
-              @(SCRules().count));
+
+        Class wv = [WKWebView class];
+        Method mSet = class_getInstanceMethod(wv, @selector(setNavigationDelegate:));
+        if (mSet) {
+            orig_wv_setDelegate = (void (*)(id, SEL, id))method_getImplementation(mSet);
+            method_setImplementation(mSet, (IMP)hook_wv_setNavigationDelegate);
+        } else {
+            SCWriteLog(@"未找到 WKWebView setNavigationDelegate:（WebKit 版本差异？）");
+        }
+        SCWriteLog([NSString stringWithFormat:@"已挂载：捷径=「%@」规则数=%@",
+                    SCShortcutName(), @(SCRules().count)]);
     });
 }
