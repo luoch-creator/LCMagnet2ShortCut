@@ -239,16 +239,23 @@ static void SCWVPatchClass(Class cls);
 
 #pragma mark - SFSafariViewController 拦截（应用用系统内置浏览器壳打开外链）
 
+static NSURL *SCBlankPageURL(void) {
+    static NSURL *u;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ u = [NSURL URLWithString:@"https://127.0.0.1/"]; });
+    return u;
+}
+
 static NSURL *(*orig_svc_initWithURL)(id, SEL, NSURL *);
 static id hook_svc_initWithURL(id self, SEL _cmd, NSURL *url) {
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
         SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC(%@)", why]);
-        // 不能返回加载 about:blank 的 SFSafariViewController——SFSVC 只接受
-        // http/https，其他 scheme 会抛 NSException。给一个空 UIViewController
-        // 顶替展示位（调用方一般只是 present 后立刻 dismiss）。
-        SCWriteLog(@"SFSVC 已替换为空白页");
-        return [[UIViewController alloc] init];
+        // 不能返回类型不同的对象（present 机构会 segfault），也不能传 about:blank
+        // （SFSVC 抛 NSException）。用原始 init 创建真 SFSVC，但 URL 指向必然
+        // 加载失败的地址，页内只是「无法打开页面」提示。
+        SCWriteLog(@"SFSVC 已改写为无害空页");
+        return orig_svc_initWithURL(self, _cmd, SCBlankPageURL());
     }
     return orig_svc_initWithURL(self, _cmd, url);
 }
@@ -258,8 +265,8 @@ static id hook_svc_initWithConfigURL(id self, SEL _cmd, id configuration, NSURL 
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
         SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC+cfg(%@)", why]);
-        SCWriteLog(@"SFSVC 已替换为空白页");
-        return [[UIViewController alloc] init];
+        SCWriteLog(@"SFSVC 已改写为无害空页");
+        return orig_svc_initWithURL(self, _cmd, SCBlankPageURL());
     }
     return orig_svc_initWithConfigURL(self, _cmd, configuration, url);
 }
