@@ -3,11 +3,14 @@
 // shortcuts://run-shortcut 唤起系统捷径，原始链接作为文本输入传入。
 //
 // 纯 Objective-C 手动 swizzle，不依赖 Theos/Logos，普通 clang 即可编译。
+// 拦截点：UIApplication openURL、WKWebView 导航、SFSafariViewController、
+// UIPasteboard 写入（默认磁力 magnet: 开头的剪贴板内容会直接触发捷径）。
 // 配置（可选）：与本 dylib 同目录放置 PakToShortcuts.plist：
 //   ShortcutName = "PikPak中转"
-//   Rules = [ { Scheme = "pikpak" },
-//             { Scheme = "https"; HostSuffix = "mypikpak.com" } ]
-// 规则字段：Scheme（必填）、HostSuffix / PathPrefix（可选，同时命中才算拦截）。
+//   Rules = [ { Scheme = "pikpak" }, { Scheme = "https"; HostSuffix = "mypikpak.com" } ]
+//   ClipboardPrefixes = ["magnet:"]     剪贴板触发前缀
+//   ObserveAll = true                    观察模式（记录全部流量）
+// 规则字段：Scheme（必填）、HostSuffix / PathPrefix（可选）。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -177,13 +180,77 @@ static NSString *SCEncode(NSString *s) {
     return [s stringByAddingPercentEncodingWithAllowedCharacters:safe];
 }
 
+static NSURL *SCShortcutURLForText(NSString *text);
+
 static NSURL *SCShortcutURLFor(NSURL *original) {
-    NSString *link = SCEncode(original.absoluteString ?: @"");
+    return SCShortcutURLForText(original.absoluteString ?: @"");
+}
+
+static NSURL *SCShortcutURLForText(NSString *text) {
+    NSString *link = SCEncode(text ?: @"");
     NSString *name = SCEncode(SCShortcutName());
     NSString *s = [NSString stringWithFormat:
                    @"shortcuts://run-shortcut?name=%@&input=text&text=%@",
                    name, link];
     return [NSURL URLWithString:s];
+}
+
+static void SCRunShortcutText(NSString *text, NSString *via) {
+    SCWriteLog([NSString stringWithFormat:@"拦截(%@|%@) → 捷径「%@」", via, text, SCShortcutName()]);
+    NSURL *sc = SCShortcutURLForText(text);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication.sharedApplication openURL:sc options:@{} completionHandler:^(BOOL ok) {
+            if (!ok) {
+                SCWriteLog(@"shortcuts:// 打开失败（捷径「PikPak中转」存在吗？）");
+            }
+        }];
+    });
+}
+
+#pragma mark - 剪贴板拦截（应用的"复制磁力"走 UIPasteboard，不经 openURL）
+
+static NSArray<NSString *> *SCClipboardPrefixes(void) {
+    NSArray *arr = SCConfig()[@"ClipboardPrefixes"];
+    if (![arr isKindOfClass:[NSArray class]]) {
+        arr = @[ @"magnet:" ];
+    }
+    return arr;
+}
+
+static void SCWatchPasteboardString(NSString *str) {
+    if (![str isKindOfClass:[NSString class]] || ![str length]) {
+        return;
+    }
+    BOOL hit = NO;
+    for (NSString *prefix in SCClipboardPrefixes()) {
+        if ([str hasPrefix:prefix]) {
+            hit = YES;
+            break;
+        }
+    }
+    if (hit) {
+        SCRunShortcutText(str, @"剪贴板");
+    } else if (SCObserveAll()) {
+        SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(%lu字符) %@",
+                    (unsigned long)str.length,
+                    [str length] > 120 ? [str substringToIndex:120] : str]);
+    }
+}
+
+static void (*orig_pb_setString)(id, SEL, NSString *);
+static void hook_pb_setString(id self, SEL _cmd, NSString *str) {
+    SCWatchPasteboardString(str);
+    orig_pb_setString(self, _cmd, str);
+}
+
+static void (*orig_pb_setValue)(id, SEL, id, NSString *);
+static void hook_pb_setValue(id self, SEL _cmd, id value, NSString *type) {
+    if ([value isKindOfClass:[NSString class]]) {
+        SCWatchPasteboardString(value);
+    } else if (SCObserveAll()) {
+        SCWriteLog([NSString stringWithFormat:@"观察 剪贴板写入(对象,%@)", type]);
+    }
+    orig_pb_setValue(self, _cmd, value, type);
 }
 
 #pragma mark - Hook
@@ -459,6 +526,12 @@ static void SCInit(void) {
                   (IMP)hook_wv_loadRequest, (IMP *)&orig_wv_loadRequest);
         SCSwizzle(wv, @selector(loadData:MIMEType:characterEncodingName:baseURL:),
                   (IMP)hook_wv_loadData, (IMP *)&orig_wv_loadData);
+
+        Class pb = [UIPasteboard class];
+        SCSwizzle(pb, @selector(setString:),
+                  (IMP)hook_pb_setString, (IMP *)&orig_pb_setString);
+        SCSwizzle(pb, @selector(setValue:forPasteboardType:),
+                  (IMP)hook_pb_setValue, (IMP *)&orig_pb_setValue);
 
         Class svc = objc_lookUpClass("SFSafariViewController");
         if (svc) {
