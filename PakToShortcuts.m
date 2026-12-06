@@ -224,8 +224,6 @@ static BOOL hook_canOpenURL(id self, SEL _cmd, NSURL *url) {
 // 导航（含用户点链接）都会先问 WKNavigationDelegate 的 decidePolicyFor，
 // 对 delegate 的类打补丁即可在源头拦截。delegate 类各异，按类惰性补丁一次。
 
-static void (*orig_wv_decide_old)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy));
-static void (*orig_wv_decide_new)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *));
 static void (*orig_wv_setDelegate)(id, SEL, id);
 
 static NSMutableDictionary *SCWVPatchedClasses;
@@ -246,7 +244,11 @@ static id hook_svc_initWithURL(id self, SEL _cmd, NSURL *url) {
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
         SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC(%@)", why]);
-        return orig_svc_initWithURL(self, _cmd, [NSURL URLWithString:@"about:blank"]);
+        // 不能返回加载 about:blank 的 SFSafariViewController——SFSVC 只接受
+        // http/https，其他 scheme 会抛 NSException。给一个空 UIViewController
+        // 顶替展示位（调用方一般只是 present 后立刻 dismiss）。
+        SCWriteLog(@"SFSVC 已替换为空白页");
+        return [[UIViewController alloc] init];
     }
     return orig_svc_initWithURL(self, _cmd, url);
 }
@@ -256,7 +258,8 @@ static id hook_svc_initWithConfigURL(id self, SEL _cmd, id configuration, NSURL 
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
         SCRunShortcut(url, [NSString stringWithFormat:@"SFSafariVC+cfg(%@)", why]);
-        return orig_svc_initWithConfigURL(self, _cmd, configuration, [NSURL URLWithString:@"about:blank"]);
+        SCWriteLog(@"SFSVC 已替换为空白页");
+        return [[UIViewController alloc] init];
     }
     return orig_svc_initWithConfigURL(self, _cmd, configuration, url);
 }
@@ -273,6 +276,19 @@ static void SCRunShortcut(NSURL *original, NSString *via) {
     });
 }
 
+// Compose/KMP 类框架会为每个 webview 实例动态生成新的 delegate 类
+// （类名带数字后缀），所以原始 IMP 必须按类各自保存，不能用单个静态变量。
+static NSDictionary *SCWVRecordForClass(Class cls) {
+    while (cls) {
+        NSDictionary *rec = [SCWVPatchedClasses objectForKey:NSStringFromClass(cls)];
+        if (rec) {
+            return rec;
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
 static void SCWVPatchClass(Class cls) {
     if (!cls) {
         return;
@@ -281,31 +297,44 @@ static void SCWVPatchClass(Class cls) {
     [SCWVLock lock];
     BOOL already = ([SCWVPatchedClasses objectForKey:key] != nil);
     if (!already) {
-        [SCWVPatchedClasses setObject:@YES forKey:key];
+        [SCWVPatchedClasses setObject:[NSDictionary dictionary] forKey:key];
     }
     [SCWVLock unlock];
     if (already) {
         return;
     }
 
+    NSMutableDictionary *rec = [NSMutableDictionary dictionary];
     Method m;
     m = class_getInstanceMethod(cls, @selector(webView:decidePolicyForNavigationAction:decisionHandler:));
     if (m) {
-        orig_wv_decide_old = (void (*)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy)))method_getImplementation(m);
+        [rec setObject:[NSValue valueWithPointer:(void *)method_getImplementation(m)]
+                forKey:@"old"];
         method_setImplementation(m, (IMP)SCWVDecideOld);
         SCWriteLog(@"已补丁 delegate(老签名)");
     }
     m = class_getInstanceMethod(cls, @selector(webView:decidePolicyFor:preferences:userInfo:decisionHandler:));
     if (m) {
-        orig_wv_decide_new = (void (*)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *)))method_getImplementation(m);
+        [rec setObject:[NSValue valueWithPointer:(void *)method_getImplementation(m)]
+                forKey:@"new"];
         method_setImplementation(m, (IMP)SCWVDecideNew);
         SCWriteLog(@"已补丁 delegate(新签名)");
     }
-    SCWriteLog([NSString stringWithFormat:@"WKNavigationDelegate 类=%@ 已处理", key]);
+    [SCWVLock lock];
+    [SCWVPatchedClasses setObject:rec forKey:key];
+    [SCWVLock unlock];
+    if (!rec.count) {
+        SCWriteLog([NSString stringWithFormat:@"delegate 类=%@ 未实现 decidePolicyFor（跳过）", key]);
+    } else {
+        SCWriteLog([NSString stringWithFormat:@"WKNavigationDelegate 类=%@ 已补丁", key]);
+    }
 }
 
 static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
                           WKNavigationAction *nav, void (^decisionHandler)(WKNavigationActionPolicy)) {
+    NSDictionary *rec = SCWVRecordForClass(object_getClass(self));
+    void (*orig)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy)) =
+        rec ? (void (*)(id, SEL, WKWebView *, WKNavigationAction *, void (^)(WKNavigationActionPolicy)))[[rec objectForKey:@"old"] pointerValue] : NULL;
     NSURL *url = nav.request.URL;
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
@@ -313,12 +342,19 @@ static void SCWVDecideOld(id self, SEL _cmd, WKWebView *webView,
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
-    orig_wv_decide_old(self, _cmd, webView, nav, decisionHandler);
+    if (orig) {
+        orig(self, _cmd, webView, nav, decisionHandler);
+    } else {
+        decisionHandler(WKNavigationActionPolicyAllow);
+    }
 }
 
 static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
                           WKNavigationAction *nav, WKWebpagePreferences *prefs, id userInfo,
                           void (^decisionHandler)(WKNavigationActionPolicy, WKWebpagePreferences *)) {
+    NSDictionary *rec = SCWVRecordForClass(object_getClass(self));
+    void (*orig)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *)) =
+        rec ? (void (*)(id, SEL, WKWebView *, WKNavigationAction *, WKWebpagePreferences *, id, void (^)(WKNavigationActionPolicy, WKWebpagePreferences *)))[[rec objectForKey:@"new"] pointerValue] : NULL;
     NSURL *url = nav.request.URL;
     NSString *why = nil;
     if (url && SCShouldIntercept(url, &why)) {
@@ -326,7 +362,11 @@ static void SCWVDecideNew(id self, SEL _cmd, WKWebView *webView,
         decisionHandler(WKNavigationActionPolicyCancel, prefs ?: [[WKWebpagePreferences alloc] init]);
         return;
     }
-    orig_wv_decide_new(self, _cmd, webView, nav, prefs, userInfo, decisionHandler);
+    if (orig) {
+        orig(self, _cmd, webView, nav, prefs, userInfo, decisionHandler);
+    } else {
+        decisionHandler(WKNavigationActionPolicyAllow, prefs ?: [[WKWebpagePreferences alloc] init]);
+    }
 }
 
 static void hook_wv_setNavigationDelegate(id self, SEL _cmd, id delegate) {
