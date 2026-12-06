@@ -20,6 +20,12 @@
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
 
+#pragma mark - 前置声明
+
+static NSInteger SCSwizzleLog(Class cls, SEL sel, IMP newImp, IMP *origOut);
+static void SCWriteLog(NSString *msg);
+static void SCWVPatchPasteboardClass(Class cls);
+
 #pragma mark - 配置
 
 static NSString *SCDefaultShortcutName(void) {
@@ -301,6 +307,32 @@ static void hook_pb_setObjects(id self, SEL _cmd, NSArray *objects) {
     orig_pb_setObjects(self, _cmd, objects);
 }
 
+static NSMutableDictionary *SCPBPatchedClasses;
+static NSLock *SCPBLock;
+
+static void SCWVPatchPasteboardClass(Class cls) {
+    if (!cls) {
+        return;
+    }
+    NSString *key = NSStringFromClass(cls);
+    [SCPBLock lock];
+    BOOL already = ([SCPBPatchedClasses objectForKey:key] != nil);
+    if (!already) {
+        [SCPBPatchedClasses setObject:@YES forKey:key];
+    }
+    [SCPBLock unlock];
+    if (already) {
+        return;
+    }
+    NSInteger n = 0;
+    n += SCSwizzleLog(cls, @selector(setString:), (IMP)hook_pb_setString, (IMP *)&orig_pb_setString);
+    n += SCSwizzleLog(cls, @selector(setValue:forPasteboardType:), (IMP)hook_pb_setValue, (IMP *)&orig_pb_setValue);
+    n += SCSwizzleLog(cls, @selector(setData:forPasteboardType:), (IMP)hook_pb_setData, (IMP *)&orig_pb_setData);
+    n += SCSwizzleLog(cls, @selector(setItems:), (IMP)hook_pb_setItems, (IMP *)&orig_pb_setItems);
+    n += SCSwizzleLog(cls, @selector(setObjects:), (IMP)hook_pb_setObjects, (IMP *)&orig_pb_setObjects);
+    SCWriteLog([NSString stringWithFormat:@"剪贴板补丁 %@：命中 %ld/5 个 setter", key, (long)n]);
+}
+
 #pragma mark - Hook
 
 static void (*orig_openURL_options_completion)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL));
@@ -535,6 +567,18 @@ static long hook_wv_loadData(id self, SEL _cmd, NSData *data, NSString *mime,
     return orig_wv_loadData(self, _cmd, data, mime, enc, base);
 }
 
+static NSInteger SCSwizzleLog(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        SCWriteLog([NSString stringWithFormat:@"类 %@ 无方法 %@（跳过）",
+                    NSStringFromClass(cls), NSStringFromSelector(sel)]);
+        return 0;
+    }
+    *origOut = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+    return 1;
+}
+
 static void SCSwizzle(Class cls, SEL sel, IMP newImp, IMP *origOut) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
@@ -550,6 +594,8 @@ __attribute__((constructor))
 static void SCInit(void) {
     SCWVPatchedClasses = [NSMutableDictionary dictionary];
     SCWVLock = [[NSLock alloc] init];
+    SCPBPatchedClasses = [NSMutableDictionary dictionary];
+    SCPBLock = [[NSLock alloc] init];
     dispatch_async(dispatch_get_main_queue(), ^{
         Class cls = [UIApplication class];
         SCSwizzle(cls, @selector(openURL:options:completionHandler:),
@@ -575,17 +621,24 @@ static void SCInit(void) {
         SCSwizzle(wv, @selector(loadData:MIMEType:characterEncodingName:baseURL:),
                   (IMP)hook_wv_loadData, (IMP *)&orig_wv_loadData);
 
+        SCWVPatchPasteboardClass([UIPasteboard class]);
+        // 系统可能返回 UIPasteboard 私有子类实例（子类重写 setter 时父类钩子失效），
+        // 挂住 generalPasteboard 取到真实实例后再按实际类补一次丁。
         Class pb = [UIPasteboard class];
-        SCSwizzle(pb, @selector(setString:),
-                  (IMP)hook_pb_setString, (IMP *)&orig_pb_setString);
-        SCSwizzle(pb, @selector(setValue:forPasteboardType:),
-                  (IMP)hook_pb_setValue, (IMP *)&orig_pb_setValue);
-        SCSwizzle(pb, @selector(setData:forPasteboardType:),
-                  (IMP)hook_pb_setData, (IMP *)&orig_pb_setData);
-        SCSwizzle(pb, @selector(setItems:),
-                  (IMP)hook_pb_setItems, (IMP *)&orig_pb_setItems);
-        SCSwizzle(pb, @selector(setObjects:),
-                  (IMP)hook_pb_setObjects, (IMP *)&orig_pb_setObjects);
+        Method mGP = class_getClassMethod(pb, @selector(generalPasteboard));
+        if (mGP) {
+            IMP origGP = method_getImplementation(mGP);
+            __block dispatch_once_t once;
+            method_setImplementation(mGP, imp_implementationWithBlock(^id(id selfCls) {
+                id inst = ((id(*)(id, SEL))origGP)(selfCls, @selector(generalPasteboard));
+                dispatch_once(&once, ^{
+                    SCWVPatchPasteboardClass(object_getClass(inst));
+                    SCWriteLog([NSString stringWithFormat:@"剪贴板实际类=%@",
+                                NSStringFromClass(object_getClass(inst))]);
+                });
+                return inst;
+            }));
+        }
 
         Class svc = objc_lookUpClass("SFSafariViewController");
         if (svc) {
@@ -597,7 +650,7 @@ static void SCInit(void) {
         } else {
             SCWriteLog(@"SFSafariViewController 类不存在（此环境无 SafariServices）");
         }
-        SCWriteLog([NSString stringWithFormat:@"已挂载：捷径=「%@」规则数=%@",
-                    SCShortcutName(), @(SCRules().count)]);
+        SCWriteLog([NSString stringWithFormat:@"已挂载 v8：捷径=「%@」规则数=%@ 剪贴板前缀=%@",
+                    SCShortcutName(), @(SCRules().count), SCClipboardPrefixes()]);
     });
 }
